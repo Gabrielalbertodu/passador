@@ -22,7 +22,7 @@ import {
   Volume2,
   X,
 } from "lucide-react";
-import MediaSlide from "@/components/MediaSlide";
+import MediaSlide, { type MediaControlCommand } from "@/components/MediaSlide";
 const PptxViewerStage = lazy(() => import("@/components/PptxViewerStage"));
 import { createLinkItem, fileAccept, prepareFile, type ParsedImport } from "@/lib/importers";
 import { createId, estimateLocalStorage, readDeck, readMedia, writeDeck, writeMedia } from "@/lib/local-db";
@@ -82,7 +82,19 @@ function normalizeLink(value: string): string {
   return parsed.href;
 }
 
+type DisplayBounds = { availLeft: number; availTop: number; availWidth: number; availHeight: number };
+type DisplayDetails = { screens: Array<DisplayBounds & { isPrimary?: boolean }>; currentScreen: DisplayBounds };
+type WindowWithDisplayDetails = Window & { getScreenDetails?: () => Promise<DisplayDetails> };
+type ProjectionMessage =
+  | { type: "ready" | "closed" | "stop" }
+  | { type: "select"; itemId: string }
+  | { type: "media-control"; command: Omit<MediaControlCommand, "commandId"> };
+const PROJECTION_CHANNEL_NAME = "apresenta-projection-v1";
+
 export default function Home() {
+  const launchParams = new URLSearchParams(window.location.search);
+  const projectionWindow = launchParams.get("projection") === "1";
+  const projectionItemId = launchParams.get("item");
   const [items, setItems] = useState<PresentationItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [title, setTitle] = useState(EMPTY_DECK_TITLE);
@@ -90,9 +102,14 @@ export default function Home() {
   const [saveState, setSaveState] = useState<"saved" | "saving" | "error">("saved");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
-  const [presenting, setPresenting] = useState(false);
+  const [presenting, setPresenting] = useState(projectionWindow);
+  const [projectionActive, setProjectionActive] = useState(false);
+  const [fullscreenPrompt, setFullscreenPrompt] = useState(projectionWindow);
   const [projectionControlsVisible, setProjectionControlsVisible] = useState(false);
+  const [jumpInputVisible, setJumpInputVisible] = useState(false);
+  const [jumpValue, setJumpValue] = useState("");
   const [mediaRestartToken, setMediaRestartToken] = useState(0);
+  const [mediaCommand, setMediaCommand] = useState<MediaControlCommand | null>(null);
   const [linkDialog, setLinkDialog] = useState(false);
   const [linkValue, setLinkValue] = useState("");
   const [linkName, setLinkName] = useState("");
@@ -105,6 +122,9 @@ export default function Home() {
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const projectionRef = useRef<HTMLDivElement>(null);
+  const jumpInputRef = useRef<HTMLInputElement>(null);
+  const projectionChannelRef = useRef<BroadcastChannel | null>(null);
+  const projectionPopupRef = useRef<Window | null>(null);
   const copiedItem = useRef<PresentationItem | null>(null);
   const pptxKeyboardForwardedRef = useRef(false);
   const pptxReadyKeyRef = useRef<string | null>(null);
@@ -113,8 +133,14 @@ export default function Home() {
   const pendingPptxNavigationRef = useRef<{ key: string; fromIndex: number; targetIndex: number } | null>(null);
   const projectionControlsTimer = useRef<number | undefined>(undefined);
   const noticeTimer = useRef<number | undefined>(undefined);
+  const itemsRef = useRef(items);
+  const selectedIdRef = useRef(selectedId);
+  const navigateToRef = useRef<(target: number) => void>(() => undefined);
+  const mediaCommandSequenceRef = useRef(0);
 
   const selectedItem = items.find((item) => item.id === selectedId) ?? items[0] ?? null;
+  itemsRef.current = items;
+  selectedIdRef.current = selectedId;
   const activeIndex = Math.max(items.findIndex((item) => item.id === selectedItem?.id), 0);
   const selectedPosition = selectedItem ? activeIndex + 1 : 0;
   const itemTotal = items.length;
@@ -152,12 +178,13 @@ export default function Home() {
     void readDeck().then((deck) => {
       if (deck) {
         setTitle(deck.title || EMPTY_DECK_TITLE);
-        setItems((deck.items || []).map((item) => {
+        const restoredItems = (deck.items || []).map((item) => {
           const cleanItem = { ...item };
           delete cleanItem.previewSvg;
           return cleanItem;
-        }));
-        setSelectedId(deck.items?.[0]?.id ?? null);
+        });
+        setItems(restoredItems);
+        setSelectedId(restoredItems.find((item) => item.id === projectionItemId)?.id ?? restoredItems[0]?.id ?? null);
       }
     }).catch((error: unknown) => {
       console.error("Falha ao abrir os dados locais:", error);
@@ -170,7 +197,15 @@ export default function Home() {
       if (noticeTimer.current != null) window.clearTimeout(noticeTimer.current);
       if (projectionControlsTimer.current != null) window.clearTimeout(projectionControlsTimer.current);
     };
-  }, [showNotice]);
+  }, [projectionItemId, showNotice]);
+
+  useEffect(() => {
+    if (!projectionWindow || !isLoaded || !presenting || document.fullscreenElement) return;
+    const target = projectionRef.current ?? document.documentElement;
+    void target.requestFullscreen({ navigationUI: "hide" })
+      .then(() => setFullscreenPrompt(false))
+      .catch(() => setFullscreenPrompt(true));
+  }, [isLoaded, presenting, projectionWindow]);
 
   useEffect(() => {
     if (!isLoaded) return;
@@ -218,6 +253,10 @@ export default function Home() {
   useEffect(() => {
     const onFullscreenChange = () => {
       if (!document.fullscreenElement) {
+        if (projectionWindow) {
+          setFullscreenPrompt(true);
+          return;
+        }
         setPresenting(false);
         setProjectionPptx({});
         setProjectionPptxKey(null);
@@ -227,11 +266,13 @@ export default function Home() {
         loadedPptxKeyRef.current = null;
         pendingPptxNavigationRef.current = null;
         if (projectionControlsTimer.current != null) window.clearTimeout(projectionControlsTimer.current);
+      } else {
+        setFullscreenPrompt(false);
       }
     };
     document.addEventListener("fullscreenchange", onFullscreenChange);
     return () => document.removeEventListener("fullscreenchange", onFullscreenChange);
-  }, []);
+  }, [projectionWindow]);
 
   const updateItem = useCallback((id: string, patch: Partial<PresentationItem>) => {
     setItems((current) => current.map((item) => item.id === id ? { ...item, ...patch } : item));
@@ -314,8 +355,79 @@ export default function Home() {
         pptxReadyKeyRef.current = null;
       }
     }
-    setSelectedId(nextItem.id);
+    const updateSelection = () => setSelectedId(nextItem.id);
+    const transitionDocument = document as Document & { startViewTransition?: (callback: () => void) => unknown };
+    if (transitionDocument.startViewTransition && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      transitionDocument.startViewTransition(updateSelection);
+    } else {
+      updateSelection();
+    }
   }, [activeMedia, activeMediaKey, items, presenting, projectionPptx, queuePptxNavigation, selectedItem]);
+  navigateToRef.current = navigateTo;
+
+  useEffect(() => {
+    if (!("BroadcastChannel" in window)) return;
+    const channel = new BroadcastChannel(PROJECTION_CHANNEL_NAME);
+    projectionChannelRef.current = channel;
+    channel.onmessage = (event: MessageEvent<ProjectionMessage>) => {
+      const message = event.data;
+      if (message.type === "ready") {
+        if (!projectionWindow) setProjectionActive(true);
+        const currentId = selectedIdRef.current ?? itemsRef.current[0]?.id;
+        if (currentId) channel.postMessage({ type: "select", itemId: currentId } satisfies ProjectionMessage);
+        return;
+      }
+      if (message.type === "select") {
+        const destination = itemsRef.current.findIndex((item) => item.id === message.itemId);
+        if (destination >= 0 && itemsRef.current[destination]?.id !== selectedIdRef.current) {
+          navigateToRef.current(destination);
+        }
+        return;
+      }
+      if (message.type === "media-control") {
+        const command = message.command;
+        if (!itemsRef.current.some((item) => item.id === command.itemId)) return;
+        if (command.action === "volume" && command.value != null) {
+          updateItem(command.itemId, { volume: command.value });
+        }
+        setMediaCommand({
+          ...command,
+          commandId: `${Date.now()}-${mediaCommandSequenceRef.current += 1}`,
+        });
+        return;
+      }
+      if (message.type === "stop") {
+        if (projectionWindow) window.close();
+        else setProjectionActive(false);
+        return;
+      }
+      if (message.type === "closed" && !projectionWindow) setProjectionActive(false);
+    };
+    const announceClosed = () => channel.postMessage({ type: "closed" } satisfies ProjectionMessage);
+    if (projectionWindow) {
+      window.addEventListener("beforeunload", announceClosed);
+      channel.postMessage({ type: "ready" } satisfies ProjectionMessage);
+    }
+    return () => {
+      window.removeEventListener("beforeunload", announceClosed);
+      channel.close();
+      if (projectionChannelRef.current === channel) projectionChannelRef.current = null;
+    };
+  }, [projectionWindow, updateItem]);
+
+  useEffect(() => {
+    if (!projectionChannelRef.current || (!projectionWindow && !projectionActive) || !selectedItem) return;
+    projectionChannelRef.current.postMessage({ type: "select", itemId: selectedItem.id } satisfies ProjectionMessage);
+  }, [projectionActive, projectionWindow, selectedItem?.id]);
+
+  const publishMediaControl = useCallback((command: Omit<MediaControlCommand, "commandId">) => {
+    if (!projectionChannelRef.current || (!projectionWindow && !projectionActive)) return;
+    projectionChannelRef.current.postMessage({ type: "media-control", command } satisfies ProjectionMessage);
+  }, [projectionActive, projectionWindow]);
+
+  useEffect(() => {
+    if (jumpInputVisible) jumpInputRef.current?.focus();
+  }, [jumpInputVisible]);
 
   const addParsedImports = useCallback(async (files: FileList | File[]) => {
     if (!files.length) return;
@@ -404,30 +516,59 @@ export default function Home() {
       showNotice("Adicione pelo menos um arquivo ou link para começar a projeção.");
       return;
     }
-    if (!selectedItem && items[0]) setSelectedId(items[0].id);
+    const popup = window.open("about:blank", "apresenta-projection", "popup=yes,width=1280,height=800");
+    if (!popup) {
+      showNotice("O navegador bloqueou a nova janela. Permita pop-ups para apresentar.");
+      return;
+    }
     try {
-      const target = projectionRef.current ?? document.documentElement;
-      if (!target.requestFullscreen) throw new Error("Tela cheia indisponível neste navegador.");
-      await target.requestFullscreen({ navigationUI: "hide" });
-      if (selectedItem?.kind === "pptx" && activeMedia && activeMediaKey === selectedItem.assetId) {
-        const key = selectedItem.assetId ?? selectedItem.id;
-        setProjectionPptx({ [key]: { item: selectedItem, blob: activeMedia } });
-        setProjectionPptxKey(key);
-      } else {
-        setProjectionPptx({});
-        setProjectionPptxKey(null);
+      const displayDetailsPromise = (window as WindowWithDisplayDetails).getScreenDetails?.().catch(() => undefined);
+      await writeDeck(title, items);
+      if (popup.closed) return;
+      try {
+        const displayDetails = await displayDetailsPromise;
+        const secondScreen = displayDetails?.screens.find((screen) => screen !== displayDetails.currentScreen && !screen.isPrimary)
+          ?? displayDetails?.screens.find((screen) => screen !== displayDetails.currentScreen);
+        if (secondScreen && !popup.closed) {
+          popup.moveTo(secondScreen.availLeft, secondScreen.availTop);
+          popup.resizeTo(secondScreen.availWidth, secondScreen.availHeight);
+        }
+      } catch {
       }
-      pptxReadyKeyRef.current = null;
-      pendingPptxNavigationRef.current = null;
-      setProjectionControlsVisible(false);
-      setPresenting(true);
+      const projectionUrl = new URL(window.location.href);
+      projectionUrl.searchParams.set("projection", "1");
+      projectionUrl.searchParams.set("item", selectedItem?.id ?? items[0]!.id);
+      popup.location.replace(projectionUrl.toString());
+      popup.focus();
+      projectionPopupRef.current = popup;
+      setProjectionActive(true);
+    } catch (error) {
+      popup.close();
+      console.error("Falha ao preparar a janela de apresentação:", error);
+      showNotice("Não foi possível preparar a apresentação. Tente novamente.");
+    }
+  };
+
+  const enterProjectionFullscreen = async () => {
+    const target = projectionRef.current ?? document.documentElement;
+    try {
+      await target.requestFullscreen({ navigationUI: "hide" });
+      setFullscreenPrompt(false);
     } catch {
-      setPresenting(false);
-      showNotice("A janela do navegador bloqueou a tela cheia. Tente F11 ou permita a tela cheia para este aplicativo.");
+      setFullscreenPrompt(true);
+      showNotice("O navegador não permitiu tela cheia. Tente novamente pelo botão.");
     }
   };
 
   const stopProjection = () => {
+    if (projectionWindow) {
+      window.close();
+      return;
+    }
+    projectionChannelRef.current?.postMessage({ type: "stop" } satisfies ProjectionMessage);
+    if (projectionPopupRef.current && !projectionPopupRef.current.closed) projectionPopupRef.current.close();
+    projectionPopupRef.current = null;
+    setProjectionActive(false);
     if (document.fullscreenElement) void document.exitFullscreen();
     setProjectionPptx({});
     setProjectionPptxKey(null);
@@ -445,7 +586,8 @@ export default function Home() {
     const target = event.target as HTMLElement | null;
     const editingText = !!target?.closest("input, textarea, select, [contenteditable='true']");
 
-    if (presenting && ["ArrowRight", "ArrowDown", "PageDown", "ArrowLeft", "ArrowUp", "PageUp"].includes(event.key)) {
+    const controllingPresentation = presenting || projectionActive;
+    if (controllingPresentation && ["ArrowRight", "ArrowDown", "PageDown", "ArrowLeft", "ArrowUp", "PageUp"].includes(event.key)) {
       event.preventDefault();
       event.stopImmediatePropagation();
       if (event.repeat) return;
@@ -453,7 +595,13 @@ export default function Home() {
       navigateTo(activeIndex + (forward ? 1 : -1));
       return;
     }
-    if (presenting && /^[1-9]$/.test(event.key)) {
+    if (controllingPresentation && event.key.toLowerCase() === "t" && !editingText) {
+      event.preventDefault();
+      setJumpValue("");
+      setJumpInputVisible(true);
+      return;
+    }
+    if (controllingPresentation && /^[1-9]$/.test(event.key) && !editingText) {
       event.preventDefault();
       event.stopImmediatePropagation();
       if (event.repeat) return;
@@ -497,7 +645,7 @@ export default function Home() {
       event.preventDefault();
       navigateTo(activeIndex - 1);
     }
-  }, [activeIndex, addDuplicate, items, navigateTo, presenting, selectedItem, showNotice]);
+  }, [activeIndex, addDuplicate, items, navigateTo, presenting, projectionActive, selectedItem, showNotice]);
 
   useEffect(() => {
     window.addEventListener("keydown", onKeyDown, true);
@@ -532,7 +680,7 @@ export default function Home() {
   const inputId = "presentation-file-picker";
 
   return (
-    <div className={`app-shell ${presenting ? "is-presenting" : ""}`} ref={projectionRef}>
+    <div className={`app-shell ${presenting ? "is-presenting" : ""} ${projectionWindow && fullscreenPrompt ? "presenter-windowed" : ""}`} ref={projectionRef}>
       {!presenting && (
         <header className="topbar">
           <a className="brand" href="./" aria-label="Apresenta — início">
@@ -543,6 +691,14 @@ export default function Home() {
           <label className="deck-name-wrap" htmlFor="deck-title">NOME DA APRESENTAÇÃO</label>
           <input id="deck-title" className="deck-title-input" value={title} maxLength={80} onChange={(event) => setTitle(event.target.value)} aria-label="Nome da apresentação" disabled={!isLoaded} />
           <div className={`save-indicator ${saveState}`}><span className="save-dot" /><span>{titleStatus}</span></div>
+          {projectionActive && (
+            <div className="presenter-controller" aria-label="Controles da apresentação">
+              <span className="controller-status"><i /> PROJEÇÃO ATIVA</span>
+              <button type="button" onClick={() => navigateTo(activeIndex - 1)} disabled={activeIndex === 0} aria-label="Item anterior"><ArrowLeft size={16} /></button>
+              <button type="button" onClick={() => navigateTo(activeIndex + 1)} disabled={activeIndex >= itemTotal - 1} aria-label="Próximo item"><ArrowRight size={16} /></button>
+              <button type="button" className="controller-stop" onClick={stopProjection}><X size={14} /> Encerrar</button>
+            </div>
+          )}
           <button className="button button-add" type="button" onClick={() => fileInputRef.current?.click()} disabled={!isLoaded || busy}>
             {busy ? <Loader2 className="spin" size={16} /> : <Plus size={17} />}
             Adicionar arquivos
@@ -580,7 +736,7 @@ export default function Home() {
                   type="button"
                   draggable
                   className={`sequence-item ${item.id === selectedItem?.id ? "is-selected" : ""} ${draggedId === item.id ? "is-dragged" : ""}`}
-                  onClick={() => setSelectedId(item.id)}
+                  onClick={() => navigateTo(index)}
                   onDragStart={(event) => { setDraggedId(item.id); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", item.id); }}
                   onDragEnd={() => setDraggedId(null)}
                   onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = "move"; }}
@@ -637,7 +793,10 @@ export default function Home() {
                     blob={activeMediaKey === selectedItem.assetId ? activeMedia : null}
                     presenting={presenting}
                     restartToken={mediaRestartToken}
+                    mediaCommand={mediaCommand}
+                    muteOutput={projectionActive && !presenting}
                     onVolumeChange={(volume) => updateItem(selectedItem.id, { volume })}
+                    onMediaControl={publishMediaControl}
                     onDuration={(duration) => updateItem(selectedItem.id, { duration })}
                     onVideoEnd={() => { /* O fim do clipe pausa aqui; avançar é sempre manual. */ }}
                     onNavigate={(delta) => navigateTo(activeIndex + delta)}
@@ -675,25 +834,39 @@ export default function Home() {
               <>
                 {activeIndex > 0 && <button type="button" className={`projection-arrow projection-prev ${projectionControlsVisible ? "projection-ui-visible" : ""}`} tabIndex={projectionControlsVisible ? 0 : -1} aria-hidden={!projectionControlsVisible} aria-label="Item anterior — seta para esquerda" onClick={() => navigateTo(activeIndex - 1)}><ArrowLeft size={21} /></button>}
                 {activeIndex < itemTotal - 1 && <button type="button" className={`projection-arrow projection-next ${projectionControlsVisible ? "projection-ui-visible" : ""}`} tabIndex={projectionControlsVisible ? 0 : -1} aria-hidden={!projectionControlsVisible} aria-label="Próximo item — seta para direita" onClick={() => navigateTo(activeIndex + 1)}><ArrowRight size={21} /></button>}
-                <div className={`projection-hud ${projectionControlsVisible ? "projection-ui-visible" : ""}`} aria-hidden={!projectionControlsVisible}>
-                  <div className="hud-label"><span>{selectedItem?.title}</span><span className="hud-counter">{selectedPosition} / {itemTotal}</span></div>
-                  <div className="hud-track"><span style={{ width: `${itemTotal ? (selectedPosition / itemTotal) * 100 : 0}%` }} /></div>
-                </div>
                 <button type="button" className={`projection-exit ${projectionControlsVisible ? "projection-ui-visible" : ""}`} tabIndex={projectionControlsVisible ? 0 : -1} aria-hidden={!projectionControlsVisible} onClick={stopProjection} aria-label="Sair da projeção"><X size={19} /><span>Sair</span></button>
               </>
             )}
+            {projectionWindow && fullscreenPrompt && (
+              <div className="projection-start-panel">
+                <span>Apresentação aberta em outra janela</span>
+                <button type="button" onClick={() => void enterProjectionFullscreen()}><Maximize2 size={15} /> Tela cheia</button>
+                <button type="button" className="projection-close-window" onClick={stopProjection} aria-label="Fechar apresentação"><X size={16} /></button>
+              </div>
+            )}
+            {jumpInputVisible && (presenting || projectionActive) && (
+              <form className="jump-overlay" onSubmit={(event) => {
+                event.preventDefault();
+                const destination = Number(jumpValue) - 1;
+                if (Number.isInteger(destination) && destination >= 0 && destination < items.length) {
+                  navigateTo(destination);
+                  setMediaRestartToken((current) => current + 1);
+                }
+                setJumpInputVisible(false);
+              }}>
+                <label htmlFor="jump-to-item">IR PARA ITEM</label>
+                <input ref={jumpInputRef} id="jump-to-item" type="number" min="1" max={itemTotal} value={jumpValue} onChange={(event) => setJumpValue(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape") setJumpInputVisible(false); }} placeholder={`1 a ${itemTotal}`} />
+                <button type="submit">Ir</button>
+              </form>
+            )}
           </div>
 
-          {!presenting && (
+          {!presenting && selectedItem?.kind !== "video" && (
             <div className="stage-transport">
               <div className="transport-left">
                 <button type="button" className="transport-step" onClick={() => navigateTo(activeIndex - 1)} disabled={!items.length || activeIndex === 0} aria-label="Item anterior"><ArrowLeft size={17} /></button>
                 <button type="button" className="transport-step" onClick={() => navigateTo(activeIndex + 1)} disabled={!items.length || activeIndex >= items.length - 1} aria-label="Próximo item"><ArrowRight size={17} /></button>
-                <span className="transport-position">{items.length ? `${String(selectedPosition).padStart(2, "0")} / ${String(items.length).padStart(2, "0")}` : "00 / 00"}</span>
               </div>
-              {selectedItem?.kind === "video" && (
-                <div className="clip-inline"><Film size={14} /><span>Trecho</span><strong>{formatTime(selectedItem.startAt)} — {formatTime(selectedItem.endAt ?? selectedItem.duration)}</strong></div>
-              )}
               {activeMediaType && <span className="transport-volume"><Volume2 size={15} /> Som deste {selectedItem?.kind === "audio" ? "áudio" : "vídeo"}</span>}
               <button className="button button-present stage-present" type="button" onClick={() => void startProjection()} disabled={!isLoaded || !items.length}><Play size={15} fill="currentColor" /> Projetar agora</button>
             </div>
@@ -702,7 +875,7 @@ export default function Home() {
 
         {!presenting && (
           <aside className="inspector-panel" aria-label="Configurações do item">
-            <div className="inspector-header"><div><span className="eyebrow">AJUSTES</span><h2>Item selecionado</h2></div><span className="inspector-position">{selectedItem ? `${String(selectedPosition).padStart(2, "0")} / ${String(itemTotal).padStart(2, "0")}` : "— / —"}</span></div>
+            <div className="inspector-header"><div><span className="eyebrow">AJUSTES</span><h2>Item selecionado</h2></div></div>
             {selectedItem ? (
               <>
                 <div className="inspector-file">

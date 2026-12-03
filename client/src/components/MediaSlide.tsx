@@ -123,12 +123,18 @@ function toEmbedUrl(raw: string): string {
   try {
     const url = new URL(raw);
     const host = url.hostname.replace(/^www\./, "");
-    if (host === "youtu.be") return `https://www.youtube.com/embed/${url.pathname.slice(1)}`;
-    if (host === "youtube.com" || host === "m.youtube.com") {
-      const id = url.searchParams.get("v");
-      if (url.pathname === "/watch" && id) return `https://www.youtube.com/embed/${id}`;
+    if (["youtu.be", "youtube.com", "m.youtube.com", "music.youtube.com"].includes(host)) {
+      const pathParts = url.pathname.split("/").filter(Boolean);
+      const id = host === "youtu.be"
+        ? pathParts[0]
+        : url.pathname === "/watch"
+          ? url.searchParams.get("v")
+          : ["shorts", "embed", "live"].includes(pathParts[0] ?? "")
+            ? pathParts[1]
+            : undefined;
+      if (id && /^[\w-]{11}$/.test(id)) return `https://www.youtube-nocookie.com/embed/${id}`;
     }
-    if (host === "vimeo.com" && /^\/\d+$/.test(url.pathname)) return `https://player.vimeo.com/video/${url.pathname.slice(1)}`;
+    if (host === "vimeo.com" && /^\/\d+\/?$/.test(url.pathname)) return `https://player.vimeo.com/video/${url.pathname.split("/").filter(Boolean)[0]}`;
   } catch {
     return raw;
   }
@@ -140,19 +146,30 @@ interface MediaSlideProps {
   blob: Blob | null;
   presenting: boolean;
   restartToken: number;
+  mediaCommand: MediaControlCommand | null;
+  muteOutput: boolean;
   onVolumeChange: (volume: number) => void;
   onDuration: (duration: number) => void;
+  onMediaControl: (command: Omit<MediaControlCommand, "commandId">) => void;
   onVideoEnd: () => void;
   onNavigate?: (delta: number) => void;
 }
 
-export default function MediaSlide({ item, blob, presenting, restartToken, onVolumeChange, onDuration, onVideoEnd, onNavigate }: MediaSlideProps) {
+export interface MediaControlCommand {
+  commandId: string;
+  itemId: string;
+  action: "play" | "pause" | "seek" | "volume";
+  value?: number;
+}
+
+export default function MediaSlide({ item, blob, presenting, restartToken, mediaCommand, muteOutput, onVolumeChange, onMediaControl, onDuration, onVideoEnd, onNavigate }: MediaSlideProps) {
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(item.duration ?? 0);
   const [playDenied, setPlayDenied] = useState(false);
   const [volume, setVolume] = useState(item.volume ?? 0.8);
+  const lastMediaCommandRef = useRef<string | null>(null);
 
   const mediaUrl = useMemo(() => {
     if (!blob || item.kind === "pptx" || item.kind === "pdf") return undefined;
@@ -183,9 +200,9 @@ export default function MediaSlide({ item, blob, presenting, restartToken, onVol
     if (!element) return;
     const syncedVolume = Math.max(0.05, Math.min(item.volume ?? 0.8, 1));
     element.volume = syncedVolume;
-    element.muted = false;
+    element.muted = muteOutput;
     setVolume(syncedVolume);
-  }, [item.id, item.volume, mediaUrl]);
+  }, [item.id, item.volume, mediaUrl, muteOutput]);
 
   const lastRestartToken = useRef(restartToken);
   useEffect(() => {
@@ -200,17 +217,29 @@ export default function MediaSlide({ item, blob, presenting, restartToken, onVol
       : requestedStart;
     element.currentTime = start;
     setCurrentTime(start);
-    if (presenting) {
-      void element.play().then(() => setPlayDenied(false)).catch(() => setPlayDenied(true));
-    }
-  }, [item.id, item.kind, item.startAt, presenting, restartToken]);
+  }, [item.id, item.kind, item.startAt, restartToken]);
 
   useEffect(() => {
     const element = mediaRef.current;
-    if (!element || !presenting || !mediaUrl) return;
-    const attempt = element.play();
-    if (attempt) void attempt.then(() => setPlayDenied(false)).catch(() => setPlayDenied(true));
-  }, [presenting, item.id, mediaUrl]);
+    if (!element || !mediaCommand || mediaCommand.itemId !== item.id || lastMediaCommandRef.current === mediaCommand.commandId) return;
+    lastMediaCommandRef.current = mediaCommand.commandId;
+    if (mediaCommand.action === "seek" && mediaCommand.value != null && Number.isFinite(mediaCommand.value)) {
+      const lowerBound = item.kind === "video" ? Math.max(item.startAt ?? 0, 0) : 0;
+      const upperBound = item.kind === "video" && item.endAt != null ? item.endAt : duration;
+      const currentTime = Math.max(lowerBound, Math.min(mediaCommand.value, upperBound || mediaCommand.value));
+      element.currentTime = currentTime;
+      setCurrentTime(currentTime);
+    } else if (mediaCommand.action === "volume" && mediaCommand.value != null) {
+      const nextVolume = Math.max(0.05, Math.min(mediaCommand.value, 1));
+      element.volume = nextVolume;
+      element.muted = muteOutput;
+      setVolume(nextVolume);
+    } else if (mediaCommand.action === "pause") {
+      element.pause();
+    } else if (mediaCommand.action === "play") {
+      void element.play().then(() => setPlayDenied(false)).catch(() => setPlayDenied(true));
+    }
+  }, [duration, item.endAt, item.id, item.kind, item.startAt, mediaCommand, muteOutput]);
 
   useEffect(() => {
     if (presenting) return;
@@ -222,20 +251,25 @@ export default function MediaSlide({ item, blob, presenting, restartToken, onVol
     const element = mediaRef.current;
     if (!element) return;
     if (element.paused) {
-      void element.play().then(() => setPlayDenied(false)).catch(() => setPlayDenied(true));
+      void element.play().then(() => {
+        setPlayDenied(false);
+        onMediaControl({ itemId: item.id, action: "play" });
+      }).catch(() => setPlayDenied(true));
     } else {
       element.pause();
+      onMediaControl({ itemId: item.id, action: "pause" });
     }
-  }, []);
+  }, [item.id, muteOutput, onMediaControl]);
 
   const updateVolume = (value: number) => {
     const safeVolume = Math.min(1, Math.max(0.05, value));
     setVolume(safeVolume);
     if (mediaRef.current) {
       mediaRef.current.volume = safeVolume;
-      mediaRef.current.muted = false;
+      mediaRef.current.muted = muteOutput;
     }
     onVolumeChange(safeVolume);
+    onMediaControl({ itemId: item.id, action: "volume", value: safeVolume });
   };
 
   if (item.kind === "pptx") {
@@ -265,8 +299,9 @@ export default function MediaSlide({ item, blob, presenting, restartToken, onVol
               <button type="button" aria-label="Próximo item" onClick={() => onNavigate(1)}><ArrowRight size={15} /></button>
             </span>
           )}
-          <a className="link-popup" href={item.linkUrl} target="_blank" rel="noreferrer" title="Abrir em outra aba se o site bloquear a exibição aqui">
+          <a className="link-popup" href={item.linkUrl} target="_blank" rel="noreferrer" title="Abrir link em nova aba">
             <ExternalLink size={14} />
+            <span>Abrir link</span>
           </a>
         </div>
         {item.linkUrl && (
@@ -275,7 +310,7 @@ export default function MediaSlide({ item, blob, presenting, restartToken, onVol
             src={toEmbedUrl(item.linkUrl)}
             title={item.title}
             referrerPolicy="strict-origin-when-cross-origin"
-            allow="autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write"
+            allow="picture-in-picture; encrypted-media; clipboard-write"
             allowFullScreen
             sandbox="allow-forms allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-presentation allow-modals allow-downloads"
             onMouseLeave={() => window.focus()}
@@ -299,7 +334,7 @@ export default function MediaSlide({ item, blob, presenting, restartToken, onVol
     setDuration(length);
     onDuration(length);
     element.volume = Math.max(0.05, Math.min(item.volume ?? 0.8, 1));
-    element.muted = false;
+    element.muted = muteOutput;
     if (item.kind === "video" && start > 0) element.currentTime = Math.min(start, Math.max(length - 0.01, 0));
   };
 
@@ -311,8 +346,8 @@ export default function MediaSlide({ item, blob, presenting, restartToken, onVol
       src={mediaUrl}
       controls={false}
       playsInline
-      autoPlay={presenting}
-      muted={false}
+      autoPlay={false}
+      muted={muteOutput}
       preload="auto"
       onLoadedMetadata={onLoadedMetadata}
       onPlay={() => { setPlaying(true); setPlayDenied(false); }}
@@ -328,6 +363,7 @@ export default function MediaSlide({ item, blob, presenting, restartToken, onVol
       }}
       onEnded={() => { setPlaying(false); onVideoEnd(); }}
       onVolumeChange={(event) => {
+        if (muteOutput) return;
         if (event.currentTarget.muted || event.currentTarget.volume < 0.05) {
           event.currentTarget.muted = false;
           event.currentTarget.volume = Math.max(0.05, volume);
@@ -340,8 +376,8 @@ export default function MediaSlide({ item, blob, presenting, restartToken, onVol
       ref={mediaRef as React.RefObject<HTMLAudioElement>}
       src={mediaUrl}
       controls={false}
-      autoPlay={presenting}
-      muted={false}
+      autoPlay={false}
+      muted={muteOutput}
       preload="auto"
       onLoadedMetadata={onLoadedMetadata}
       onPlay={() => { setPlaying(true); setPlayDenied(false); }}
@@ -349,6 +385,7 @@ export default function MediaSlide({ item, blob, presenting, restartToken, onVol
       onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)}
       onEnded={() => setPlaying(false)}
       onVolumeChange={(event) => {
+        if (muteOutput) return;
         if (event.currentTarget.muted || event.currentTarget.volume < 0.05) {
           event.currentTarget.muted = false;
           event.currentTarget.volume = Math.max(0.05, volume);
@@ -385,6 +422,7 @@ export default function MediaSlide({ item, blob, presenting, restartToken, onVol
             if (!element) return;
             element.currentTime = Number(event.target.value);
             setCurrentTime(element.currentTime);
+            onMediaControl({ itemId: item.id, action: "seek", value: element.currentTime });
           }}
         />
         <span className="media-time">{clock(end)}</span>
