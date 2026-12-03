@@ -95,6 +95,7 @@ export default function Home() {
   const launchParams = new URLSearchParams(window.location.search);
   const projectionWindow = launchParams.get("projection") === "1";
   const projectionItemId = launchParams.get("item");
+  const initialProjectionSessionId = launchParams.get("projectionSession");
   const [items, setItems] = useState<PresentationItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [title, setTitle] = useState(EMPTY_DECK_TITLE);
@@ -104,6 +105,7 @@ export default function Home() {
   const [notice, setNotice] = useState("");
   const [presenting, setPresenting] = useState(projectionWindow);
   const [projectionActive, setProjectionActive] = useState(false);
+  const [projectionSessionId, setProjectionSessionId] = useState<string | null>(projectionWindow ? initialProjectionSessionId : null);
   const [fullscreenPrompt, setFullscreenPrompt] = useState(projectionWindow);
   const [projectionControlsVisible, setProjectionControlsVisible] = useState(false);
   const [jumpInputVisible, setJumpInputVisible] = useState(false);
@@ -366,8 +368,8 @@ export default function Home() {
   navigateToRef.current = navigateTo;
 
   useEffect(() => {
-    if (!("BroadcastChannel" in window)) return;
-    const channel = new BroadcastChannel(PROJECTION_CHANNEL_NAME);
+    if (!("BroadcastChannel" in window) || !projectionSessionId) return;
+    const channel = new BroadcastChannel(`${PROJECTION_CHANNEL_NAME}:${projectionSessionId}`);
     projectionChannelRef.current = channel;
     channel.onmessage = (event: MessageEvent<ProjectionMessage>) => {
       const message = event.data;
@@ -413,7 +415,7 @@ export default function Home() {
       channel.close();
       if (projectionChannelRef.current === channel) projectionChannelRef.current = null;
     };
-  }, [projectionWindow, updateItem]);
+  }, [projectionSessionId, projectionWindow, updateItem]);
 
   useEffect(() => {
     if (!projectionChannelRef.current || (!projectionWindow && !projectionActive) || !selectedItem) return;
@@ -521,6 +523,8 @@ export default function Home() {
       showNotice("O navegador bloqueou a nova janela. Permita pop-ups para apresentar.");
       return;
     }
+    const sessionId = createId();
+    setProjectionSessionId(sessionId);
     try {
       const displayDetailsPromise = (window as WindowWithDisplayDetails).getScreenDetails?.().catch(() => undefined);
       await writeDeck(title, items);
@@ -538,6 +542,7 @@ export default function Home() {
       const projectionUrl = new URL(window.location.href);
       projectionUrl.searchParams.set("projection", "1");
       projectionUrl.searchParams.set("item", selectedItem?.id ?? items[0]!.id);
+      projectionUrl.searchParams.set("projectionSession", sessionId);
       popup.location.replace(projectionUrl.toString());
       popup.focus();
       projectionPopupRef.current = popup;
@@ -569,6 +574,7 @@ export default function Home() {
     if (projectionPopupRef.current && !projectionPopupRef.current.closed) projectionPopupRef.current.close();
     projectionPopupRef.current = null;
     setProjectionActive(false);
+    setProjectionSessionId(null);
     if (document.fullscreenElement) void document.exitFullscreen();
     setProjectionPptx({});
     setProjectionPptxKey(null);
